@@ -219,6 +219,33 @@ function packNote(p) {
   return ps > 1 ? `pack of ${ps}` : "";
 }
 
+// Pricing rules — an exact mirror of pamusika_unit_price / pamusika_stock_used
+// in sizes-and-bulk-pricing.sql. The server is what actually records the
+// price; these only have to show the same number before the sale is sent.
+const productSizes = (p) => (Array.isArray(p.sizes) ? p.sizes : []);
+const findSize = (p, label) => productSizes(p).find((s) => s.label === label);
+function unitPriceFor(p, qty, sizeLabel) {
+  if (sizeLabel) { const s = findSize(p, sizeLabel); return s ? Number(s.price) : Number(p.price); }
+  let best = null;
+  (Array.isArray(p.price_tiers) ? p.price_tiers : []).forEach((t) => {
+    if (Number(t.min) <= Math.abs(qty) && (!best || Number(t.min) > Number(best.min))) best = t;
+  });
+  return best ? Number(best.price) : Number(p.price);
+}
+const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
+const lineTotalFor = (p, qty, sizeLabel) => round2(unitPriceFor(p, qty, sizeLabel) * qty);
+function stockUsedFor(p, qty, sizeLabel) {
+  if (!sizeLabel) return qty;
+  const s = findSize(p, sizeLabel);
+  return qty * (s ? Number(s.uses) || 1 : 1);
+}
+const lineName = (p, sizeLabel) => (sizeLabel ? `${p.name} (${sizeLabel})` : p.name);
+// "10+ at $0.925 each · 50+ at $0.92 each"
+function tierHint(p) {
+  const tiers = (Array.isArray(p.price_tiers) ? p.price_tiers : []).slice().sort((a, b) => a.min - b.min);
+  return tiers.map((t) => `${t.min}+ at ${priceFmt(t.price)} each`).join(" · ");
+}
+
 function filterProducts(products, search) {
   const q = search.trim().toLowerCase();
   const list = q ? products.filter((p) => p.name.toLowerCase().includes(q)) : [...products];
@@ -1264,28 +1291,31 @@ export function Seller({ user, onExit, businessName, sellMode }) {
   const myTotal = today.reduce((a, x) => a + Number(x.total), 0);
   const myCount = today.length;
 
-  const addToCart = (product, units) => {
+  // A basket line is one product at one size — the same product in two
+  // sizes is two lines.
+  const sameLine = (c, product, size) => c.product.id === product.id && (c.size || null) === (size || null);
+  const addToCart = (product, units, size = null) => {
     setCart((prev) => {
-      const existing = prev.find((c) => c.product.id === product.id);
-      if (existing) return prev.map((c) => c.product.id === product.id ? { ...c, units: c.units + units } : c);
-      return [...prev, { product, units }];
+      const existing = prev.find((c) => sameLine(c, product, size));
+      if (existing) return prev.map((c) => sameLine(c, product, size) ? { ...c, units: c.units + units } : c);
+      return [...prev, { product, units, size }];
     });
     setAdding(null);
-    setToast("Added to cart");
+    setToast(`Added ${lineName(product, size)}`);
     setTimeout(() => setToast(""), 1200);
   };
   // Sets the exact quantity rather than adding on top — used for correcting
   // to something other than a plain +1 (e.g. 3 packs, or half a pack).
-  const setCartQty = (product, units) => {
+  const setCartQty = (product, units, size = null) => {
     setCart((prev) => {
-      if (units <= 0) return prev.filter((c) => c.product.id !== product.id);
-      const existing = prev.find((c) => c.product.id === product.id);
-      if (existing) return prev.map((c) => c.product.id === product.id ? { ...c, units } : c);
-      return [...prev, { product, units }];
+      if (units <= 0) return prev.filter((c) => !sameLine(c, product, size));
+      const existing = prev.find((c) => sameLine(c, product, size));
+      if (existing) return prev.map((c) => sameLine(c, product, size) ? { ...c, units } : c);
+      return [...prev, { product, units, size }];
     });
     setAdding(null);
   };
-  const removeFromCart = (id) => setCart((prev) => prev.filter((c) => c.product.id !== id));
+  const removeFromCart = (line) => setCart((prev) => prev.filter((c) => !sameLine(c, line.product, line.size)));
 
   // Keep the basket saved on this phone so an accidental logout doesn't lose it
   useEffect(() => { store.set(cartKey, cart); }, [cart, cartKey]);
@@ -1297,7 +1327,7 @@ export function Seller({ user, onExit, businessName, sellMode }) {
       let changed = false;
       const next = prev.map((c) => {
         const fresh = products.find((p) => p.id === c.product.id);
-        if (fresh && (fresh.price !== c.product.price || fresh.name !== c.product.name)) {
+        if (fresh && JSON.stringify(fresh) !== JSON.stringify(c.product)) {
           changed = true; return { ...c, product: fresh };
         }
         return c;
@@ -1307,16 +1337,16 @@ export function Seller({ user, onExit, businessName, sellMode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [products]);
 
-  const cartTotal = cart.reduce((a, c) => a + c.units * Number(c.product.price), 0);
+  const cartTotal = cart.reduce((a, c) => a + lineTotalFor(c.product, c.units, c.size), 0);
   const cartCount = cart.reduce((a, c) => a + c.units, 0);
 
   const checkout = async ({ customer, phone, discount = 0, finalTotal, soldAt } = {}) => {
     if (cart.length === 0) return;
-    const items = cart.map((c) => ({ product_id: c.product.id, qty: c.units }));
+    const items = cart.map((c) => (c.size ? { product_id: c.product.id, qty: c.units, size: c.size } : { product_id: c.product.id, qty: c.units }));
     const lines = cart.map((c) => ({
-      name: c.product.name, units: c.units,
-      price: Number(c.product.price), pack_size: c.product.pack_size || 1,
-      total: c.units * Number(c.product.price),
+      name: lineName(c.product, c.size), units: c.units,
+      price: unitPriceFor(c.product, c.units, c.size), pack_size: c.size ? 1 : (c.product.pack_size || 1),
+      total: lineTotalFor(c.product, c.units, c.size),
     }));
     const baseReceipt = {
       when: soldAt ? new Date(soldAt) : new Date(), seller: user.name, business: businessName,
@@ -1410,25 +1440,29 @@ export function Seller({ user, onExit, businessName, sellMode }) {
             <FileText size={17} /> Close day &amp; submit cash-up
           </button>
           <SectionTitle>New sale</SectionTitle>
-          <p style={S.hint}>Tap "+ Add" to add one — tap again for another. Tap the name to set an exact amount (3 packs, half a pack, etc).</p>
+          <p style={S.hint}>Tap "+ Add" to add one — tap again for another. Tap the name to set an exact amount (3 packs, half a pack, etc). Products with sizes ask which size.</p>
           <SearchBar value={search} onChange={setSearch} />
           <div className="pk-shopgrid">
             {products.length === 0 && <p style={S.empty}>No products yet. Ask the admin to add stock.</p>}
             {products.length > 0 && shown.length === 0 && <p style={S.empty}>No products match “{search}”.</p>}
             {shown.map((p) => {
               const low = p.qty <= 0;
-              const inCart = cart.find((c) => c.product.id === p.id);
+              const sizes = productSizes(p);
+              const inBasket = cart.filter((c) => c.product.id === p.id).reduce((a, c) => a + c.units, 0);
+              const priceText = sizes.length
+                ? `${sizes.length} sizes · from ${priceFmt(Math.min(...sizes.map((s) => Number(s.price))))}`
+                : `${priceFmt(p.price)}/pack${tierHint(p) ? " · bulk prices" : ""}`;
               return (
-                <div key={p.id} style={{ ...S.card, ...S.cardPop, ...(inCart ? S.cardInCart : {}) }}>
+                <div key={p.id} style={{ ...S.card, ...S.cardPop, ...(inBasket ? S.cardInCart : {}) }}>
                   <div style={{ fontSize: 22, marginRight: 4 }}>{emojiFor(p.name)}</div>
                   <button onClick={() => setAdding(p)}
                     style={{ flex: 1, background: "none", border: "none", padding: 0, margin: 0, textAlign: "left", cursor: "pointer", color: "inherit" }}>
-                    <div style={S.cardName}>{p.name}{inCart && <span style={S.cartBadge}>{inCart.units} in basket</span>}</div>
+                    <div style={S.cardName}>{p.name}{inBasket > 0 && <span style={S.cartBadge}>{inBasket} in basket</span>}</div>
                     <div style={S.cardMeta}>
-                      {priceFmt(p.price)}/pack · {low ? <span style={{ color: "#C0392B", fontWeight: 600 }}>out of stock</span> : stockLabel(p)}
+                      {priceText} · {low ? <span style={{ color: "#C0392B", fontWeight: 600 }}>out of stock</span> : stockLabel(p)}
                     </div>
                   </button>
-                  <button style={S.sellBtn} onClick={() => addToCart(p, 1)}>+ Add</button>
+                  <button style={S.sellBtn} onClick={() => (sizes.length ? setAdding(p) : addToCart(p, 1))}>+ Add</button>
                 </div>
               );
             })}
@@ -1454,8 +1488,8 @@ export function Seller({ user, onExit, businessName, sellMode }) {
       )}
 
       {adding && (
-        <AddToCartModal product={adding} onClose={() => setAdding(null)} onAdd={setCartQty}
-          initialUnits={(cart.find((c) => c.product.id === adding.id) || {}).units} />
+        <AddToCartModal product={adding} cart={cart} onClose={() => setAdding(null)}
+          onSet={setCartQty} onAddOne={(p, size) => addToCart(p, 1, size)} />
       )}
       {showCart && (
         <CartModal cart={cart} total={cartTotal} customers={customerHistory(sales)} onClose={() => setShowCart(false)}
@@ -1474,31 +1508,68 @@ export function Seller({ user, onExit, businessName, sellMode }) {
 }
 
 // Sets the exact quantity for a product in the basket — reached by tapping
-// a product's name (the "+ Add" button itself just adds one directly,
-// without opening this). Pre-filled with what's already in the basket, if
-// anything, so this doubles as "edit the amount" rather than only "add".
-function AddToCartModal({ product, onClose, onAdd, initialUnits }) {
-  const editing = initialUnits != null;
-  const [packs, setPacks] = useState(editing ? String(initialUnits) : "");
+// a product's name, or "+ Add" on a product with sizes. Pre-filled with
+// what's already in the basket for the chosen size, so it doubles as "edit
+// the amount". For a product with sizes, each size also has its own one-tap
+// "+1". The price follows the bulk bands live as the quantity is typed.
+function AddToCartModal({ product, cart, onClose, onSet, onAddOne }) {
+  const sizes = productSizes(product);
+  const hasSizes = sizes.length > 0;
+  const lineFor = (sz) => cart.find((c) => c.product.id === product.id && (c.size || null) === (sz || null));
+  const [size, setSize] = useState(hasSizes ? sizes[0].label : null);
+  const [packs, setPacks] = useState(() => { const l = lineFor(hasSizes ? sizes[0].label : null); return l ? String(l.units) : ""; });
   const [warned, setWarned] = useState(false);
+  const editing = !!lineFor(size);
   const totalPacks = parseFloat(packs) || 0;
-  const totalPrice = totalPacks * Number(product.price);
-  const oversell = totalPacks > product.qty;
+  const unitPrice = unitPriceFor(product, totalPacks || 1, size);
+  const totalPrice = lineTotalFor(product, totalPacks, size);
+  const oversell = stockUsedFor(product, totalPacks, size) > product.qty;
+  const hint = hasSizes ? "" : tierHint(product);
+
+  const pickSize = (label) => {
+    setSize(label);
+    const l = lineFor(label);
+    setPacks(l ? String(l.units) : "");
+    setWarned(false);
+  };
 
   const handleAdd = () => {
     if (totalPacks <= 0 && !editing) return; // 0 only makes sense as "remove" when already in the basket
     if (oversell && !warned) { setWarned(true); return; }
-    onAdd(product, totalPacks);
+    onSet(product, totalPacks, size);
   };
 
   return (
     <Modal onClose={onClose} title={`${emojiFor(product.name)} ${product.name}`}>
-      <p style={{ ...S.hint, marginTop: 0 }}>
-        {priceFmt(product.price)} per pack{packNote(product) ? ` · ${packNote(product)}` : ""} · {stockLabel(product)} available
-      </p>
-      <Field label="Number of packs" value={packs} onChange={setPacks} type="number" placeholder="0" />
+      {hasSizes ? (
+        <>
+          <p style={{ ...S.hint, marginTop: 0 }}>{product.qty} in stock, shared by all sizes. Tap "+1" to add one, or pick a size and type an amount.</p>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 12 }}>
+            {sizes.map((s) => {
+              const l = lineFor(s.label);
+              const picked = size === s.label;
+              return (
+                <div key={s.label} style={{ ...S.card, ...(picked ? S.cardInCart : {}) }}>
+                  <button onClick={() => pickSize(s.label)}
+                    style={{ flex: 1, background: "none", border: "none", padding: 0, textAlign: "left", cursor: "pointer", color: "inherit" }}>
+                    <div style={S.cardName}>{s.label}{l && <span style={S.cartBadge}>{l.units} in basket</span>}</div>
+                    <div style={S.cardMeta}>{priceFmt(s.price)} each</div>
+                  </button>
+                  <button style={S.sellBtn} onClick={() => onAddOne(product, s.label)}>+1</button>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      ) : (
+        <p style={{ ...S.hint, marginTop: 0 }}>
+          {priceFmt(product.price)} per pack{packNote(product) ? ` · ${packNote(product)}` : ""} · {stockLabel(product)} available
+          {hint && <><br />Bulk: {hint}</>}
+        </p>
+      )}
+      <Field label={hasSizes ? `How many ${size}` : "Number of packs"} value={packs} onChange={(v) => { setPacks(v); setWarned(false); }} type="number" placeholder="0" />
       <div style={S.sellSummary}>
-        <span>{totalPacks} pack{totalPacks === 1 ? "" : "s"}</span>
+        <span>{totalPacks} × {priceFmt(unitPrice)}</span>
         <span style={{ fontWeight: 800 }}>{money(totalPrice)}</span>
       </div>
       {oversell && warned && (
@@ -1557,14 +1628,14 @@ function CartModal({ cart, total, customers = [], onClose, onRemove, onCheckout 
       {cart.length === 0 && <p style={S.empty}>Basket is empty.</p>}
       <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 14 }}>
         {cart.map((c) => (
-          <div key={c.product.id} style={S.cartLine}>
+          <div key={`${c.product.id}|${c.size || ""}`} style={S.cartLine}>
             <div style={{ fontSize: 20 }}>{emojiFor(c.product.name)}</div>
             <div style={{ flex: 1 }}>
-              <div style={S.cardName}>{c.product.name}</div>
-              <div style={S.cardMeta}>{c.units} × {priceFmt(c.product.price)}</div>
+              <div style={S.cardName}>{lineName(c.product, c.size)}</div>
+              <div style={S.cardMeta}>{c.units} × {priceFmt(unitPriceFor(c.product, c.units, c.size))}</div>
             </div>
-            <div style={{ fontWeight: 800 }}>{money(c.units * Number(c.product.price))}</div>
-            <button style={S.delBtn} onClick={() => onRemove(c.product.id)}><X size={16} /></button>
+            <div style={{ fontWeight: 800 }}>{money(lineTotalFor(c.product, c.units, c.size))}</div>
+            <button style={S.delBtn} onClick={() => onRemove(c)}><X size={16} /></button>
           </div>
         ))}
       </div>
@@ -1776,8 +1847,7 @@ function SellerInvoices({ sales, allSales, businessName, sellerName, products, b
   const pendingInvoices = pendingList.map((s, idx) => {
     const lines = s.items.map((it) => {
       const p = (products || []).find((pp) => pp.id === it.product_id);
-      const price = p ? Number(p.price) : 0;
-      return { product_name: p ? p.name : "Item", qty: it.qty, total: price * it.qty };
+      return { product_name: p ? lineName(p, it.size) : "Item", qty: it.qty, total: p ? lineTotalFor(p, it.qty, it.size) : 0 };
     });
     return {
       key: `pending-${idx}`, invoice_no: null, pending: true,
@@ -1888,23 +1958,23 @@ function CloseDayModal({ sales, user, onClose, onSubmitted }) {
   const [reportedIds, setReportedIds] = useState(() => new Set()); // sale ids already covered by an earlier cash-up this day
   const [legacyCutoff, setLegacyCutoff] = useState(null); // fallback time-cutoff, only for cash-ups from before sale_ids existed
   const [priorCount, setPriorCount] = useState(0);    // how many cash-ups already done this day
-  const [balanceBroughtForward, setBalanceBroughtForward] = useState(0); // the actual cash counted last time, carried into this one
-
-  // The running float: whatever cash was actually counted at the last
-  // cash-up (any day, not just this one) is where this one starts from —
-  // same idea as a real cash book's "balance b/d". This is independent of
-  // which day is picked above; it's about real chronological order.
+  // The change float the supervisor handed over this morning (e.g. $50).
+  // All cash, float included, goes back at cash-up, so nothing carries over
+  // from yesterday — the day starts from the float alone. Pre-filled with
+  // this seller's last float since it's usually the same amount each day.
+  const [floatAmt, setFloatAmt] = useState("");
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
         const rows = await sb.select("day_reports",
-          `business_id=eq.${user.business_id}&seller_name=eq.${encodeURIComponent(user.name)}&order=created_at.desc&limit=1`);
-        if (!cancelled) setBalanceBroughtForward(rows.length ? Number(rows[0].cash_in_hand || 0) : 0);
-      } catch { if (!cancelled) setBalanceBroughtForward(0); }
+          `business_id=eq.${user.business_id}&seller_name=eq.${encodeURIComponent(user.name)}&order=created_at.desc&limit=1&select=float_amount`);
+        if (!cancelled && rows.length && Number(rows[0].float_amount) > 0) setFloatAmt(String(Number(rows[0].float_amount)));
+      } catch { /* float_amount may not exist until the SQL is run — start blank */ }
     })();
     return () => { cancelled = true; };
   }, [user.business_id, user.name]);
+  const floatNum = parseFloat(floatAmt) || 0;
 
   // When the chosen day changes, find every cash-up already submitted for
   // this seller+day and collect exactly which sales each one covered — a
@@ -1941,12 +2011,10 @@ function CloseDayModal({ sales, user, onClose, onSubmitted }) {
   );
   const salesTotal = dayInvoices.reduce((a, inv) => a + inv.total, 0);
   const expensesTotal = expenses.reduce((a, e) => a + Number(e.amount || 0), 0);
-  // Balance b/d + sales − purchases/expenses = what SHOULD be in the till.
-  // Typing the actually-counted cash below doesn't change this figure — it's
-  // shown purely to guide, not to police — but whatever gets typed becomes
-  // the next cash-up's own balance b/d, since that's the real count that
-  // actually carries forward, not the theoretical one.
-  const expectedCash = balanceBroughtForward + salesTotal - expensesTotal;
+  // Float + sales − purchases/expenses = what SHOULD be in the till. Shown
+  // to guide, not to police.
+  const expectedCash = floatNum + salesTotal - expensesTotal;
+  const salesMoney = salesTotal - expensesTotal; // what's handed over on top of returning the float
   const cashNum = parseFloat(cash);
   const hasCash = cash !== "" && !isNaN(cashNum);
   const diff = hasCash ? cashNum - expectedCash : 0;
@@ -1959,21 +2027,23 @@ function CloseDayModal({ sales, user, onClose, onSubmitted }) {
         seller_name: user.name,
         report_date: day,
         sales_total: salesTotal,
-        // Left blank, the float just carries forward unchanged rather than
-        // being wiped to 0 — an admin skipping the count shouldn't erase
-        // whatever cash genuinely is in the till.
-        cash_in_hand: hasCash ? cashNum : balanceBroughtForward,
+        cash_in_hand: hasCash ? cashNum : expectedCash,
         tx_count: dayInvoices.length,
         note: note.trim() || null,
         expenses: expenses,
         expenses_total: expensesTotal,
         confirmed: false,
+        float_amount: floatNum,
       };
+      const saleIds = dayInvoices.flatMap((inv) => inv.lines.map((l) => l.id));
       try {
-        await sb.insert("day_reports", { ...base, sale_ids: dayInvoices.flatMap((inv) => inv.lines.map((l) => l.id)) });
+        await sb.insert("day_reports", { ...base, sale_ids: saleIds });
       } catch (e) {
-        // `sale_ids` may not exist yet on older deployments — same submit without it
-        await sb.insert("day_reports", base);
+        // Run sizes-and-bulk-pricing.sql to add float_amount; until then the
+        // cash-up still goes through, just without the float stored.
+        const { float_amount, ...noFloat } = base;
+        try { await sb.insert("day_reports", { ...noFloat, sale_ids: saleIds }); }
+        catch { await sb.insert("day_reports", noFloat); }
       }
       onSubmitted();
     } catch (e) { alert(e.message); }
@@ -1986,10 +2056,7 @@ function CloseDayModal({ sales, user, onClose, onSubmitted }) {
         <span style={S.fieldLabel}>Day</span>
         <input style={S.input} type="date" value={day} max={todayStr} onChange={(e) => setDay(e.target.value)} />
       </div>
-      <div style={S.cartTotalRow}>
-        <span>Balance b/d</span>
-        <span>{money(balanceBroughtForward)}</span>
-      </div>
+      <Field label="Float — change given this morning ($)" value={floatAmt} onChange={setFloatAmt} type="number" placeholder="e.g. 50" />
       {priorCount > 0 && (
         <p style={{ ...S.hint, color: mango, marginTop: 0 }}>
           You already did {priorCount} cash-up{priorCount > 1 ? "s" : ""} for this day. This one only counts sales not already included in an earlier one.
@@ -2022,9 +2089,14 @@ function CloseDayModal({ sales, user, onClose, onSubmitted }) {
 
       <SectionTitle>Cash</SectionTitle>
       <div style={S.cartTotalRow}>
-        <span>Expected cash (balance b/d + sales − spent)</span>
+        <span>Expected cash (float + sales − spent)</span>
         <span>{money(expectedCash)}</span>
       </div>
+      {floatNum > 0 && (
+        <p style={{ ...S.hint, marginTop: 0 }}>
+          Hand back: <b>{money(floatNum)}</b> float + <b>{money(salesMoney)}</b> sales money.
+        </p>
+      )}
       <Field label="Actual cash in hand ($)" value={cash} onChange={setCash} type="number" placeholder="0.00" />
       {hasCash && (
         <div style={{ ...S.cartTotalRow, background: Math.abs(diff) < 0.005 ? "rgba(43,208,122,0.15)" : "rgba(245,166,35,0.15)", color: diff < -0.005 ? "#FF8B7A" : accent }}>
@@ -2241,7 +2313,7 @@ function CategorySidebar({ open, onClose, current, onPick, counts, cats = [], on
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           {onAdd && <button style={{ ...S.btn, ...S.btnGold, width: "100%" }} onClick={onAdd}><Plus size={17} /> Add product</button>}
           {onBulk && <button style={{ ...S.btn, ...S.btnGhost, width: "100%" }} onClick={onBulk}><FileText size={16} /> Bulk add from list</button>}
-          {onSelectSupplier && <button style={{ ...S.btn, ...S.btnGhost, width: "100%" }} onClick={onSelectSupplier}><Check size={16} /> Select products → assign supplier</button>}
+          {onSelectSupplier && <button style={{ ...S.btn, ...S.btnGhost, width: "100%" }} onClick={onSelectSupplier}><Check size={16} /> Select products → supplier or combine sizes</button>}
           {onManageCats && <button style={{ ...S.btn, ...S.btnGhost, width: "100%" }} onClick={onManageCats}><Pencil size={15} /> Manage categories</button>}
         </div>
       </div>
@@ -2313,6 +2385,7 @@ function StockManager({ products, onChange, businessId, cats = [], onCatsChange 
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState(() => new Set());
   const [assigningSupplier, setAssigningSupplier] = useState(false);
+  const [combining, setCombining] = useState(false);
   const [showArchived, setShowArchived] = useState(false); // archived products (discontinued, kept for history) are hidden by default
 
   const add = async () => {
@@ -2342,7 +2415,12 @@ function StockManager({ products, onChange, businessId, cats = [], onCatsChange 
   };
 
   const saveEdit = async (id, fields) => {
-    await sb.patch("products", `id=eq.${id}`, fields);
+    try {
+      await sb.patch("products", `id=eq.${id}`, fields);
+    } catch (e) {
+      alert(`Couldn't save: ${e.message}\n\nIf you just added sizes or bulk prices, make sure sizes-and-bulk-pricing.sql has been run in Supabase.`);
+      return;
+    }
     setEditing(null);
     await onChange();
   };
@@ -2414,6 +2492,10 @@ function StockManager({ products, onChange, businessId, cats = [], onCatsChange 
           <div style={{ display: "flex", gap: 8 }}>
             <button style={{ ...S.btn, ...S.btnGhost, padding: "9px 12px", fontSize: 13 }}
               onClick={() => { setSelectMode(false); setSelected(new Set()); }}>Done</button>
+            <button style={{ ...S.btn, ...S.btnGhost, padding: "9px 12px", fontSize: 13 }}
+              disabled={selected.size < 2} onClick={() => setCombining(true)}>
+              Combine sizes
+            </button>
             <button style={{ ...S.btn, ...S.btnDark, padding: "9px 12px", fontSize: 13 }}
               disabled={selected.size === 0} onClick={() => setAssigningSupplier(true)}>
               Assign supplier{selected.size ? ` (${selected.size})` : ""}
@@ -2456,7 +2538,12 @@ function StockManager({ products, onChange, businessId, cats = [], onCatsChange 
               )}
               <div style={{ flex: 1 }}>
                 <div style={S.cardName}>{p.name} {p.archived ? <span style={S.outTag}>archived</span> : p.qty <= 0 ? <span style={S.outTag}>out — restock</span> : p.qty <= p.low_at ? <span style={S.lowTag}>low</span> : null}</div>
-                <div style={S.cardMeta}>{priceFmt(p.price)}/pack · {p.tithe_pct}% to God{ps > 1 ? ` · pack of ${ps}` : ""}{p.category ? <> · <span style={{ color: goldLt }}>{p.category}</span></> : ""}</div>
+                <div style={S.cardMeta}>
+                  {productSizes(p).length
+                    ? productSizes(p).map((s) => `${s.label} ${priceFmt(s.price)}`).join(" · ")
+                    : `${priceFmt(p.price)}/pack`} · {p.tithe_pct}% to God{ps > 1 && !productSizes(p).length ? ` · pack of ${ps}` : ""}{p.category ? <> · <span style={{ color: goldLt }}>{p.category}</span></> : ""}
+                </div>
+                {tierHint(p) && <div style={S.cardMeta}>Bulk: {tierHint(p)}</div>}
                 <div style={{ ...S.cardMeta, color: p.qty <= 0 ? "#C0392B" : "#1F9D55", fontWeight: 600 }}>{p.qty <= 0 ? `${p.qty} packs — out of stock` : stockLabel(p)}</div>
               </div>
               {!selectMode && p.archived && (
@@ -2511,7 +2598,81 @@ function StockManager({ products, onChange, businessId, cats = [], onCatsChange 
       {assigningSupplier && (
         <BulkAssignSupplierModal count={selected.size} onClose={() => setAssigningSupplier(false)} onApply={applyBulkSupplier} />
       )}
+      {combining && (
+        <CombineSizesModal businessId={businessId} products={products.filter((p) => selected.has(p.id))}
+          onClose={() => setCombining(false)}
+          onDone={async () => { setCombining(false); setSelectMode(false); setSelected(new Set()); await onChange(); }} />
+      )}
     </>
+  );
+}
+
+// Turns several separate products (e.g. "Mutton cloth 250g", "Mutton cloth
+// 1kg", "Mutton cloth 10kg") into ONE product with sizes and one shared
+// stock. A new product is created and the originals are archived, not
+// changed or deleted — so every past sale still matches its original
+// product name in reports.
+function CombineSizesModal({ businessId, products, onClose, onDone }) {
+  const prefix = (() => {
+    const names = products.map((p) => p.name);
+    let pre = names[0] || "";
+    names.forEach((n) => { while (pre && !n.startsWith(pre)) pre = pre.slice(0, -1); });
+    return pre.replace(/[\s\-–(@]+$/, "").trim();
+  })();
+  const [name, setName] = useState(prefix || (products[0] ? products[0].name : ""));
+  const [rows, setRows] = useState(() => products.map((p) => ({
+    id: p.id,
+    label: (prefix && p.name.startsWith(prefix) ? p.name.slice(prefix.length) : p.name).replace(/^[\s\-–(@]+|\)$/g, "").trim() || p.name,
+    price: String(p.price), uses: "1", qty: Number(p.qty) || 0,
+  })));
+  const [busy, setBusy] = useState(false);
+  const set = (i, k, v) => setRows((prev) => prev.map((r, j) => (j === i ? { ...r, [k]: v } : r)));
+  const stock = round2(rows.reduce((a, r) => a + r.qty * (parseFloat(r.uses) || 1), 0));
+
+  const combine = async () => {
+    if (!name.trim()) return;
+    const sizes = rows.map((r) => ({ label: r.label.trim(), price: parseFloat(r.price) || 0, uses: parseFloat(r.uses) || 1 }));
+    if (sizes.some((s) => !s.label)) { alert("Give every size a name."); return; }
+    if (new Set(sizes.map((s) => s.label.toLowerCase())).size !== sizes.length) { alert("Two sizes have the same name — give each a different name."); return; }
+    const first = products[0];
+    setBusy(true);
+    try {
+      await sb.insert("products", {
+        business_id: businessId, name: name.trim(), sizes,
+        price: Math.min(...sizes.map((s) => s.price)), qty: stock,
+        tithe_pct: first.tithe_pct || 0, category: first.category || "", low_at: first.low_at || 5, pack_size: 1,
+      });
+      await sb.patch("products", `id=in.(${products.map((p) => p.id).join(",")})`, { archived: true });
+      await onDone();
+    } catch (e) {
+      alert(`Couldn't combine: ${e.message}\n\nMake sure sizes-and-bulk-pricing.sql has been run in Supabase.`);
+    }
+    setBusy(false);
+  };
+
+  return (
+    <Modal onClose={onClose} title={`Combine ${products.length} products`}>
+      <Field label="Name of the combined product" value={name} onChange={setName} />
+      <p style={{ ...S.hint, marginTop: 0 }}>
+        Each one becomes a size. "Uses" is how much of the shared stock one of that size takes — e.g. count stock in kg:
+        250g uses 0.25, 1kg uses 1, 10kg uses 10. The originals are archived (history kept).
+      </p>
+      <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
+        {rows.map((r, i) => (
+          <div key={r.id} style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <input style={{ ...S.input, flex: 1.4, minWidth: 0 }} value={r.label} placeholder="Size" onChange={(e) => set(i, "label", e.target.value)} />
+            <input style={{ ...S.input, flex: 1, minWidth: 0 }} value={r.price} placeholder="Price $" inputMode="decimal"
+              onChange={(e) => set(i, "price", e.target.value.replace(/[^0-9.]/g, ""))} />
+            <input style={{ ...S.input, flex: 1, minWidth: 0 }} value={r.uses} placeholder="Uses" inputMode="decimal"
+              onChange={(e) => set(i, "uses", e.target.value.replace(/[^0-9.]/g, ""))} />
+          </div>
+        ))}
+      </div>
+      <div style={S.sellSummary}><span>Combined stock</span><span style={{ fontWeight: 800 }}>{stock}</span></div>
+      <button style={{ ...S.btn, ...S.btnDark, width: "100%", marginTop: 8 }} disabled={busy} onClick={combine}>
+        <Check size={18} /> {busy ? "Combining…" : "Combine into one product"}
+      </button>
+    </Modal>
   );
 }
 
@@ -2623,6 +2784,29 @@ function BulkAddModal({ businessId, onClose, onDone }) {
 }
 
 // Edit price, percentage, pack size, name, low-stock level
+// A small editable table: one row per entry, a remove button each, and an
+// "add" button. Used for a product's sizes and its bulk prices.
+function RowsEditor({ rows, onChange, cols, blank, addLabel }) {
+  const set = (i, key, v) => onChange(rows.map((r, j) => (j === i ? { ...r, [key]: v } : r)));
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 12 }}>
+      {rows.map((r, i) => (
+        <div key={i} style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          {cols.map((c) => (
+            <input key={c.key} style={{ ...S.input, flex: c.flex || 1, minWidth: 0 }} value={r[c.key]} placeholder={c.placeholder}
+              inputMode={c.num ? "decimal" : undefined}
+              onChange={(e) => set(i, c.key, c.num ? e.target.value.replace(/[^0-9.]/g, "") : e.target.value)} />
+          ))}
+          <button style={S.delBtn} onClick={() => onChange(rows.filter((_, j) => j !== i))}><X size={16} /></button>
+        </div>
+      ))}
+      <button style={{ ...S.btn, ...S.btnGhost, padding: "8px 12px" }} onClick={() => onChange([...rows, { ...blank }])}>
+        <Plus size={15} /> {addLabel}
+      </button>
+    </div>
+  );
+}
+
 function EditProductModal({ product, cats = [], onClose, onSave, onDelete, onArchive }) {
   const [name, setName] = useState(product.name);
   const [price, setPrice] = useState(String(product.price));
@@ -2641,13 +2825,31 @@ function EditProductModal({ product, cats = [], onClose, onSave, onDelete, onArc
   const [busy, setBusy] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
   const [confirmText, setConfirmText] = useState("");
+  const [sizes, setSizes] = useState(() => productSizes(product).map((s) => ({ label: s.label, price: String(s.price), uses: String(s.uses ?? 1) })));
+  const [tiers, setTiers] = useState(() => (Array.isArray(product.price_tiers) ? product.price_tiers : []).map((t) => ({ min: String(t.min), price: String(t.price) })));
+  const hasSizes = sizes.some((s) => s.label.trim());
 
   const save = async () => {
     if (!name.trim()) return;
+    const cleanSizes = sizes
+      .filter((s) => s.label.trim() && parseFloat(s.price) >= 0)
+      .map((s) => ({ label: s.label.trim(), price: parseFloat(s.price) || 0, uses: parseFloat(s.uses) || 1 }));
+    if (new Set(cleanSizes.map((s) => s.label.toLowerCase())).size !== cleanSizes.length) {
+      alert("Two sizes have the same name — give each size a different name.");
+      return;
+    }
+    const cleanTiers = tiers
+      .filter((t) => parseFloat(t.min) > 0 && parseFloat(t.price) >= 0)
+      .map((t) => ({ min: parseFloat(t.min), price: parseFloat(t.price) }))
+      .sort((a, b) => a.min - b.min);
     setBusy(true);
     await onSave(product.id, {
       name: name.trim(),
-      price: parseFloat(price) || 0,
+      // With sizes, each size carries its own price; the base price is kept
+      // as the cheapest so lists and old screens still show something sane.
+      price: cleanSizes.length ? Math.min(...cleanSizes.map((s) => s.price)) : parseFloat(price) || 0,
+      sizes: cleanSizes.length ? cleanSizes : null,
+      price_tiers: !cleanSizes.length && cleanTiers.length ? cleanTiers : null,
       tithe_pct: parseFloat(pct) || 0,
       pack_size: parseInt(packSize) || 1,
       low_at: parseInt(low) || 5,
@@ -2667,7 +2869,27 @@ function EditProductModal({ product, cats = [], onClose, onSave, onDelete, onArc
   return (
     <Modal onClose={onClose} title="Edit product">
       <Field label="Product name" value={name} onChange={setName} />
-      <Field label="Selling price per pack ($)" value={price} onChange={setPrice} type="number" />
+      {!hasSizes && <Field label="Selling price per pack ($)" value={price} onChange={setPrice} type="number" />}
+
+      <SectionTitle>Sizes</SectionTitle>
+      <p style={{ ...S.hint, marginTop: 0 }}>
+        Only if this product comes in different sizes from one stock (e.g. 250g, 1kg, 10kg). "Uses" is how much of the
+        stock one of that size takes — count stock in kg and a 250g uses 0.25. Leave empty for a normal product.
+      </p>
+      <RowsEditor rows={sizes} onChange={setSizes} blank={{ label: "", price: "", uses: "1" }} addLabel="Add a size"
+        cols={[{ key: "label", placeholder: "Size, e.g. 1kg", flex: 1.4 }, { key: "price", placeholder: "Price $", num: true },
+          { key: "uses", placeholder: "Uses", num: true }]} />
+
+      {!hasSizes && <>
+        <SectionTitle>Bulk prices</SectionTitle>
+        <p style={{ ...S.hint, marginTop: 0 }}>
+          A cheaper price each when buying more. The whole quantity gets that price — e.g. from 10 at $0.925 means 10
+          cost $9.25 and 15 cost $13.88. Below the first band, the normal price applies.
+        </p>
+        <RowsEditor rows={tiers} onChange={setTiers} blank={{ min: "", price: "" }} addLabel="Add a bulk price"
+          cols={[{ key: "min", placeholder: "From quantity", num: true }, { key: "price", placeholder: "Price each $", num: true }]} />
+      </>}
+
       <Field label="Percentage to God (%)" value={pct} onChange={setPct} type="number" />
       <Field label="Items in a pack (label only)" value={packSize} onChange={setPackSize} type="number" />
       <label style={S.fieldWrap}>
@@ -2843,7 +3065,10 @@ function Transactions({ sales, products, businessId, onChange, onDeleteSale, cat
 
   // Map product name → category
   const catOf = {};
-  (products || []).forEach((p) => { catOf[p.name] = p.category || "Uncategorised"; });
+  (products || []).forEach((p) => {
+    catOf[p.name] = p.category || "Uncategorised";
+    productSizes(p).forEach((s) => { catOf[lineName(p, s.label)] = p.category || "Uncategorised"; });
+  });
   const catFor = (s) => catOf[s.product_name] || "Uncategorised";
 
   // Sales for the chosen analysis day
@@ -3174,7 +3399,6 @@ function CatchUpSaleModal({ businessId, day, recordedTotal, defaultSeller, onClo
         </div>
       )}
       <Field label="Seller name" value={seller} onChange={setSeller} placeholder="e.g. P Maisiri" />
-      <Field label="To God (%) on this amount" value={tithePct} onChange={setTithePct} type="number" placeholder="0" />
       <Field label="Note (optional)" value={note} onChange={setNote} placeholder="e.g. forgot to log a few sales" />
       {err && <p style={S.errTxt}>{err}</p>}
       <button style={{ ...S.btn, ...S.btnDark, width: "100%", marginTop: 6 }} disabled={busy || shortfall <= 0} onClick={submit}>
@@ -3189,26 +3413,36 @@ function EditInvoiceModal({ invoice, products, onClose, onChange }) {
   const [customer, setCustomer] = useState(invoice.customer);
   const [phone, setPhone] = useState(invoice.phone);
   const [lines, setLines] = useState(
-    invoice.lines.map((l) => ({ product_id: l.product_id, name: l.product_name, packs: l.qty, price: Number(l.unit_price) }))
+    invoice.lines.map((l) => ({ product_id: l.product_id, size: l.size_label || null, name: l.product_name, packs: l.qty, storedPrice: Number(l.unit_price) }))
   );
   const [addId, setAddId] = useState("");
   const [busy, setBusy] = useState(false);
 
+  // Saving reprices every line on the server at today's price/bulk band, so
+  // the total shown here uses the same rules (falling back to the stored
+  // price only if the product has since been removed).
+  const productOf = (l) => products.find((p) => p.id === l.product_id);
+  const lineUnit = (l) => { const p = productOf(l); return p ? unitPriceFor(p, l.packs || 1, l.size) : l.storedPrice; };
+  const lineTotal = (l) => { const p = productOf(l); return p ? lineTotalFor(p, l.packs, l.size) : round2(l.packs * l.storedPrice); };
+  const keyOf = (l) => `${l.product_id}|${l.size || ""}`;
+
   const setPacks = (i, v) => setLines((prev) => prev.map((l, j) => j === i ? { ...l, packs: parseFloat(v) || 0 } : l));
   const removeLine = (i) => setLines((prev) => prev.filter((_, j) => j !== i));
   const addLine = () => {
-    const p = products.find((x) => x.id === addId);
+    const [id, sz] = addId.split("|");
+    const p = products.find((x) => x.id === id);
     if (!p) return;
-    if (lines.some((l) => l.product_id === p.id)) { setAddId(""); return; }
-    setLines((prev) => [...prev, { product_id: p.id, name: p.name, packs: 1, price: Number(p.price) }]);
+    const size = sz || null;
+    if (lines.some((l) => keyOf(l) === `${id}|${size || ""}`)) { setAddId(""); return; }
+    setLines((prev) => [...prev, { product_id: p.id, size, name: lineName(p, size), packs: 1, storedPrice: unitPriceFor(p, 1, size) }]);
     setAddId("");
   };
-  const total = lines.reduce((a, l) => a + l.packs * l.price, 0);
+  const total = lines.reduce((a, l) => a + lineTotal(l), 0);
 
   const save = async () => {
     setBusy(true);
     try {
-      const items = lines.filter((l) => l.packs > 0).map((l) => ({ product_id: l.product_id, packs: l.packs }));
+      const items = lines.filter((l) => l.packs > 0).map((l) => (l.size ? { product_id: l.product_id, packs: l.packs, size: l.size } : { product_id: l.product_id, packs: l.packs }));
       await sb.rpc("edit_invoice", {
         p_invoice_no: invoice.invoice_no, p_items: items,
         p_customer: customer.trim() || null, p_phone: phone.trim() || null,
@@ -3227,11 +3461,11 @@ function EditInvoiceModal({ invoice, products, onClose, onChange }) {
       <SectionTitle>Items</SectionTitle>
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         {lines.map((l, i) => (
-          <div key={l.product_id} style={S.cartLine}>
+          <div key={keyOf(l)} style={S.cartLine}>
             <div style={{ fontSize: 20 }}>{emojiFor(l.name)}</div>
             <div style={{ flex: 1 }}>
               <div style={S.cardName}>{l.name}</div>
-              <div style={S.cardMeta}>{priceFmt(l.price)}/pack</div>
+              <div style={S.cardMeta}>{priceFmt(lineUnit(l))} each · {money(lineTotal(l))}</div>
             </div>
             <input style={{ ...S.input, width: 64, textAlign: "center" }} type="number" value={l.packs}
               onChange={(e) => setPacks(i, e.target.value)} />
@@ -3242,7 +3476,12 @@ function EditInvoiceModal({ invoice, products, onClose, onChange }) {
       <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
         <select style={{ ...S.input, flex: 1 }} value={addId} onChange={(e) => setAddId(e.target.value)}>
           <option value="">Add a product…</option>
-          {[...products].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" })).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          {[...products].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" })).flatMap((p) => {
+            const sizes = productSizes(p);
+            return sizes.length
+              ? sizes.map((s) => <option key={`${p.id}|${s.label}`} value={`${p.id}|${s.label}`}>{lineName(p, s.label)}</option>)
+              : [<option key={p.id} value={p.id}>{p.name}</option>];
+          })}
         </select>
         <button style={{ ...S.btn, ...S.btnGhost }} onClick={addLine}><Plus size={16} /></button>
       </div>
@@ -3310,7 +3549,9 @@ function CashUps({ businessId, sales = [] }) {
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         {reports.map((r) => {
           const expTotal = Number(r.expenses_total || 0);
-          const expected = Number(r.sales_total) - expTotal;
+          const floatAmt = Number(r.float_amount || 0);
+          // Same formula as the seller's Close day screen, so both agree.
+          const expected = floatAmt + Number(r.sales_total) - expTotal;
           const diff = Number(r.cash_in_hand) - expected;
           const short = diff < -0.005, over = diff > 0.005;
           const expList = Array.isArray(r.expenses) ? r.expenses : [];
@@ -3329,6 +3570,7 @@ function CashUps({ businessId, sales = [] }) {
                 <button style={S.editBtn} onClick={() => setEditing(r)}><Pencil size={15} /></button>
               </div>
               <div style={{ display: "flex", gap: 8 }}>
+                {floatAmt > 0 && <div style={{ ...S.miniStat }}><div style={S.miniLabel}>Float</div><div style={S.miniVal}>{money(floatAmt)}</div></div>}
                 <div style={{ ...S.miniStat }}><div style={S.miniLabel}>Sales</div><div style={S.miniVal}>{money(r.sales_total)}</div></div>
                 <div style={{ ...S.miniStat }}><div style={S.miniLabel}>Spent</div><div style={S.miniVal}>{money(expTotal)}</div></div>
                 <div style={{ ...S.miniStat }}><div style={S.miniLabel}>Cash</div><div style={S.miniVal}>{money(r.cash_in_hand)}</div></div>
@@ -3414,12 +3656,15 @@ function EditCashUpModal({ report, onClose, onSave, onDelete }) {
 // Reorder-suggestion math, standalone so both the local share/PDF flow and the
 // in-app "send to agent" flow compute the exact same numbers.
 export function computeReorderSuggestions(products, sales) {
-  // Sales in the last 7 days, per product name
+  // Stock sold in the last 7 days, per product. Keyed by product id so a
+  // product's sizes (e.g. "Mutton cloth (1kg)") all count toward the one
+  // shared stock, in stock units (stock_used) rather than packs of a size.
   const weekAgo = Date.now() - 7 * 86400000;
   const soldLastWeek = {};
   sales.forEach((s) => {
     if (new Date(s.sold_at).getTime() >= weekAgo) {
-      soldLastWeek[s.product_name] = (soldLastWeek[s.product_name] || 0) + Number(s.qty);
+      const k = s.product_id || s.product_name;
+      soldLastWeek[k] = (soldLastWeek[k] || 0) + Number(s.stock_used ?? s.qty);
     }
   });
 
@@ -3428,7 +3673,7 @@ export function computeReorderSuggestions(products, sales) {
     .filter((p) => p.qty <= p.low_at)
     .map((p) => {
       const box = Math.max(1, p.order_box || 1);   // selling-units per order-box
-      const sold = soldLastWeek[p.name] || 0;
+      const sold = soldLastWeek[p.id] || soldLastWeek[p.name] || 0;
       // loose selling-units needed to cover next week
       const looseNeeded = Math.max(0, Math.ceil(sold - Math.max(0, p.qty)));
       const fallbackLoose = p.qty <= 0 ? Math.max(1, p.low_at) : 0;
@@ -4966,7 +5211,12 @@ function Report({ products, low, cats = [], businessId, businessName, personName
   }, [businessId]);
 
   const catOf = {}, pctOf = {};
-  (products || []).forEach((p) => { catOf[p.name] = p.category || "Uncategorised"; pctOf[p.name] = Number(p.tithe_pct) || 0; });
+  (products || []).forEach((p) => {
+    [p.name, ...productSizes(p).map((s) => lineName(p, s.label))].forEach((n) => {
+      catOf[n] = p.category || "Uncategorised";
+      pctOf[n] = Number(p.tithe_pct) || 0;
+    });
+  });
   // Live "to God" for a sale row, using the product's CURRENT percentage —
   // except a catch-up entry (no product_id, so it can never match a real
   // product here) always uses whatever tithe was actually stamped on it at
